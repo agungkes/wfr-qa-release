@@ -1,0 +1,56 @@
+# Deploys the Voiceclone API and web Workers from the private agungkes/wfr-qa repo.
+# Started by a push to main in wfr-qa (repository_dispatch), or by hand with a ref.
+# No pull_request trigger: fork PRs must never reach the Cloudflare token.
+name: Deploy Workers
+
+on:
+  repository_dispatch:
+    types: [deploy]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or branch in agungkes/wfr-qa to deploy
+        default: main
+
+# One deploy at a time; a newer push waits instead of interrupting a half-done one.
+concurrency: deploy-workers
+
+jobs:
+  workers:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: agungkes/wfr-qa
+          ref: ${{ github.event.client_payload.sha || inputs.ref }}
+          # Fine-grained token: Contents read on wfr-qa.
+          token: ${{ secrets.CODE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build:web
+
+      # The API goes first: the web app may call routes the previous API does not have.
+      # This repo is public, so only the version ID is printed; wrangler also lists variables.
+      - name: Deploy API, then web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for app in api web; do
+            if ! (cd "apps/$app" && pnpm exec wrangler deploy) > "$RUNNER_TEMP/$app.log" 2>&1; then
+              grep -iE "error|\[code" "$RUNNER_TEMP/$app.log" || true
+              echo "Deploying $app failed. Run wrangler deploy locally for the full output."
+              exit 1
+            fi
+            echo "$app: $(grep -E 'Version ID' "$RUNNER_TEMP/$app.log")"
+          done
